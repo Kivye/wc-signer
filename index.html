@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WC Signer — Kenomic (Arbitrum Sepolia)</title>
+<style>
+  body { font-family: ui-monospace, Menlo, Consolas, monospace; background:#0d1117; color:#e6edf3; margin:0; padding:16px; }
+  h1 { font-size:18px; margin:0 0 8px; }
+  .addr { font-size:20px; font-weight:bold; background:#161b22; border:1px solid #30363d; border-radius:8px; padding:12px; word-break:break-all; }
+  .row { margin:12px 0; }
+  .status { padding:8px 12px; border-radius:6px; background:#161b22; border:1px solid #30363d; }
+  .ok { color:#3fb950; } .bad { color:#f85149; } .warn { color:#d29922; }
+  textarea { width:100%; height:90px; background:#161b22; color:#e6edf3; border:1px solid #30363d; border-radius:6px; padding:8px; box-sizing:border-box; }
+  button { background:#238636; color:#fff; border:0; border-radius:6px; padding:10px 18px; font-size:15px; cursor:pointer; }
+  button:disabled { background:#444; cursor:wait; }
+  #log { background:#010409; border:1px solid #30363d; border-radius:6px; padding:10px; height:46vh; overflow:auto; white-space:pre-wrap; word-break:break-all; font-size:12px; }
+  .small { color:#8b949e; font-size:12px; }
+</style>
+</head>
+<body>
+<h1>WalletConnect Signer — Kenomic (Arbitrum Sepolia, chain 421614)</h1>
+<div class="small">Throwaway testnet wallet generated in this page. Testnet only — never send real funds to it.</div>
+
+<div class="row"><div class="small">Wallet address</div><div class="addr" id="address">booting…</div></div>
+<div class="row status" id="status">status: booting…</div>
+<div class="row status" id="balance">balance: —</div>
+
+<div class="row">
+  <div class="small">Paste the wc: pairing URI from Kenomic (Connect Wallet → WalletConnect → copy link), then press Pair.</div>
+  <textarea id="uri" placeholder="wc:…"></textarea>
+</div>
+<div class="row"><button id="pairBtn" disabled>Pair</button> <button id="balBtn" style="background:#1f6feb">Refresh balance</button></div>
+
+<div class="row"><div class="small">Event log</div><pre id="log"></pre></div>
+
+<script type="module">
+import { Core } from 'https://esm.sh/@walletconnect/core@2.17.1';
+import { Web3Wallet } from 'https://esm.sh/@walletconnect/web3wallet@1.16.1?deps=@walletconnect/core@2.17.1,@walletconnect/utils@2.17.1,@walletconnect/types@2.17.1';
+import { buildApprovedNamespaces, getSdkError } from 'https://esm.sh/@walletconnect/utils@2.17.1';
+import { Wallet, JsonRpcProvider, getBytes, isHexString } from 'https://esm.sh/ethers@6.17.0';
+
+const PROJECT_ID = '9484654f837ec461bc19541019bd0a59';
+const CHAIN_ID = 421614;
+const CHAIN = 'eip155:421614';
+const CHAIN_HEX = '0x66eee';
+const RPC_URL = 'https://sepolia-rollup.arbitrum.io/rpc';
+const LS_KEY = 'wcSigner.kenomic.pk.v1';
+
+const METHODS = [
+  'eth_accounts', 'eth_requestAccounts',
+  'eth_sendTransaction', 'eth_signTransaction', 'eth_sendRawTransaction',
+  'personal_sign', 'eth_sign',
+  'eth_signTypedData', 'eth_signTypedData_v3', 'eth_signTypedData_v4',
+  'eth_call', 'eth_chainId', 'net_version', 'eth_blockNumber',
+  'eth_estimateGas', 'eth_gasPrice', 'eth_feeHistory', 'eth_getBalance',
+  'eth_getCode', 'eth_getStorageAt', 'eth_getTransactionCount',
+  'eth_getTransactionByHash', 'eth_getTransactionReceipt',
+  'wallet_switchEthereumChain', 'wallet_addEthereumChain', 'wallet_getCapabilities'
+];
+const EVENTS = ['accountsChanged', 'chainChanged'];
+
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const balEl = document.getElementById('balance');
+const addrEl = document.getElementById('address');
+const pairBtn = document.getElementById('pairBtn');
+
+function log(...args) {
+  const line = '[' + new Date().toISOString() + '] ' + args.map(a => {
+    if (typeof a === 'string') return a;
+    try { return JSON.stringify(a); } catch { return String(a); }
+  }).join(' ');
+  console.log(line);
+  logEl.textContent += line + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function setStatus(html) { statusEl.innerHTML = html; }
+
+let wallet, signer, provider, web3wallet, address;
+
+function loadOrCreateWallet() {
+  let pk = null;
+  try { pk = localStorage.getItem(LS_KEY); } catch (e) { log('localStorage read failed:', e.message); }
+  if (pk) {
+    wallet = new Wallet(pk);
+    log('wallet restored from this page origin storage');
+  } else {
+    wallet = Wallet.createRandom();
+    try { localStorage.setItem(LS_KEY, wallet.privateKey); } catch (e) { log('localStorage write failed:', e.message); }
+    log('NEW wallet generated in-page and persisted on this origin');
+  }
+  address = wallet.address;
+  addrEl.textContent = address;
+}
+
+async function refreshBalance() {
+  try {
+    const bal = await provider.getBalance(address);
+    const eth = Number(bal) / 1e18;
+    balEl.textContent = 'balance: ' + eth + ' ETH (Arbitrum Sepolia)';
+    log('balance checked:', eth, 'ETH');
+  } catch (e) {
+    balEl.textContent = 'balance: check failed (' + e.message + ')';
+  }
+}
+
+function toSignable(data) {
+  if (typeof data === 'string' && isHexString(data)) return getBytes(data);
+  return data;
+}
+
+function buildTx(raw) {
+  const tx = {};
+  if (!raw) return tx;
+  if (raw.to) tx.to = raw.to;
+  if (raw.value !== undefined && raw.value !== null && raw.value !== '0x0' && raw.value !== '0') tx.value = BigInt(raw.value);
+  else if (raw.value === '0x0' || raw.value === '0') tx.value = 0n;
+  if (raw.data && raw.data !== '0x') tx.data = raw.data;
+  if (raw.gas) tx.gasLimit = BigInt(raw.gas);
+  else if (raw.gasLimit) tx.gasLimit = BigInt(raw.gasLimit);
+  if (raw.maxFeePerGas) tx.maxFeePerGas = BigInt(raw.maxFeePerGas);
+  if (raw.maxPriorityFeePerGas) tx.maxPriorityFeePerGas = BigInt(raw.maxPriorityFeePerGas);
+  if (raw.gasPrice && !raw.maxFeePerGas) tx.gasPrice = BigInt(raw.gasPrice);
+  return tx;
+}
+
+async function handleRequest(topic, id, request) {
+  const method = request.method;
+  const params = request.params || [];
+  log('session_request:', method, 'id=', id);
+  let result;
+  switch (method) {
+    case 'personal_sign':
+      result = await wallet.signMessage(toSignable(params[0]));
+      break;
+    case 'eth_sign':
+      result = await wallet.signMessage(toSignable(params[1]));
+      break;
+    case 'eth_signTypedData':
+    case 'eth_signTypedData_v3':
+    case 'eth_signTypedData_v4': {
+      const td = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      const types = Object.assign({}, td.types);
+      delete types.EIP712Domain;
+      result = await wallet.signTypedData(td.domain, types, td.message);
+      break;
+    }
+    case 'eth_sendTransaction': {
+      const sent = await signer.sendTransaction(buildTx(params[0]));
+      log('tx broadcast:', sent.hash);
+      try {
+        const rc = await sent.wait(1);
+        log('tx confirmed block', rc.blockNumber, 'status', rc.status, 'hash', sent.hash);
+      } catch (e) {
+        log('tx wait note:', e.message, 'hash', sent.hash);
+      }
+      result = sent.hash;
+      refreshBalance();
+      break;
+    }
+    case 'eth_signTransaction':
+      result = await signer.signTransaction(buildTx(params[0]));
+      break;
+    case 'eth_sendRawTransaction':
+      result = await provider.send(method, params);
+      log('raw tx result:', result);
+      break;
+    case 'wallet_switchEthereumChain':
+    case 'wallet_addEthereumChain':
+      result = null;
+      break;
+    case 'wallet_getCapabilities':
+      result = {};
+      break;
+    case 'eth_accounts':
+    case 'eth_requestAccounts':
+      result = [address];
+      break;
+    case 'eth_chainId':
+      result = CHAIN_HEX;
+      break;
+    case 'net_version':
+      result = String(CHAIN_ID);
+      break;
+    default:
+      result = await provider.send(method, params);
+      break;
+  }
+  log('request result ok:', method, typeof result === 'string' ? result.slice(0, 80) : result);
+  return result;
+}
+
+async function boot() {
+  loadOrCreateWallet();
+  provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
+  signer = wallet.connect(provider);
+  refreshBalance();
+
+  const core = new Core({ projectId: PROJECT_ID });
+  web3wallet = await Web3Wallet.init({
+    core,
+    metadata: {
+      name: 'WC Signer — Kenomic testnet',
+      description: 'Self-hosted throwaway WalletConnect signer for Kenomic on Arbitrum Sepolia',
+      url: location.origin + location.pathname,
+      icons: []
+    }
+  });
+  log('Web3Wallet initialized');
+
+  const relayer = web3wallet.core.relayer;
+  relayer.on('relayer_connect', () => { setStatus('status: <span class="ok">relay connected</span> — ready to pair'); log('relay: connected'); });
+  relayer.on('relayer_disconnect', () => { setStatus('status: <span class="warn">relay disconnected</span> — reconnecting…'); log('relay: disconnected'); });
+  relayer.on('relayer_error', (e) => { log('relay error:', e && e.message ? e.message : e); });
+  setStatus('status: wallet ready — waiting for relay connection…');
+
+  web3wallet.on('session_proposal', async (proposal) => {
+    const { id, params } = proposal;
+    log('session_proposal id=', id, 'from', params.proposer && params.proposer.metadata ? params.proposer.metadata.name : '?');
+    log('requiredNamespaces:', params.requiredNamespaces || {});
+    try {
+      const namespaces = buildApprovedNamespaces({
+        proposal: params,
+        supportedNamespaces: {
+          eip155: { chains: [CHAIN], methods: METHODS, events: EVENTS, accounts: [CHAIN + ':' + address] }
+        }
+      });
+      const session = await web3wallet.approveSession({ id, namespaces });
+      log('SESSION APPROVED topic=', session.topic, 'peer=', session.peer.metadata ? session.peer.metadata.name : '?');
+    } catch (e) {
+      log('session proposal NOT approved (only eip155:421614 is supported):', e.message);
+      try {
+        let reason;
+        try { reason = getSdkError('USER_REJECTED_CHAINS'); } catch { reason = { code: 5000, message: 'Unsupported chain — only eip155:421614' }; }
+        await web3wallet.rejectSession({ id, reason });
+        log('session rejected');
+      } catch (e2) { log('reject failed:', e2.message); }
+    }
+  });
+
+  web3wallet.on('session_request', async (event) => {
+    const { topic, params, id } = event;
+    try {
+      const result = await handleRequest(topic, id, params.request);
+      await web3wallet.respondSessionRequest({ topic, response: { id, result, jsonrpc: '2.0' } });
+    } catch (e) {
+      log('request ERROR:', params.request.method, e.message);
+      try {
+        await web3wallet.respondSessionRequest({
+          topic,
+          response: { id, error: { code: 5000, message: e.message || 'request failed' }, jsonrpc: '2.0' }
+        });
+      } catch (e2) { log('respond error failed:', e2.message); }
+    }
+  });
+
+  web3wallet.on('session_delete', (e) => log('session_delete topic=', e.topic));
+  web3wallet.on('session_expire', (e) => log('session_expire topic=', e.topic));
+  web3wallet.on('session_update', (e) => log('session_update topic=', e.topic));
+  web3wallet.on('session_ping', (e) => log('session_ping topic=', e.topic));
+  try { web3wallet.on('session_request_expire', (e) => log('session_request_expire id=', e.id)); } catch {}
+
+  pairBtn.disabled = false;
+  log('READY — address', address);
+}
+
+pairBtn.addEventListener('click', async () => {
+  const uri = document.getElementById('uri').value.trim();
+  if (!uri.startsWith('wc:')) { log('pair: textarea does not contain a wc: URI'); return; }
+  pairBtn.disabled = true;
+  try {
+    log('pairing with URI len', uri.length, '…');
+    await web3wallet.core.pairing.pair({ uri });
+    log('pair() accepted by relay — waiting for session_proposal…');
+  } catch (e) {
+    log('pair() ERROR:', e.message);
+  } finally {
+    pairBtn.disabled = false;
+  }
+});
+document.getElementById('balBtn').addEventListener('click', refreshBalance);
+
+boot().catch((e) => {
+  setStatus('status: <span class="bad">BOOT FAILED</span> — ' + e.message);
+  log('BOOT FAILED:', e.message, e.stack || '');
+});
+</script>
+</body>
+</html>
